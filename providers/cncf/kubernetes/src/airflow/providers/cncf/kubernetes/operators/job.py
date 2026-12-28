@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from kubernetes.client import BatchV1Api, Configuration, models as k8s
 from kubernetes.client.api_client import ApiClient
 from kubernetes.client.rest import ApiException
+from urllib3.exceptions import HTTPError
 
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.providers.cncf.kubernetes.hooks.kubernetes import KubernetesHook
@@ -302,9 +303,8 @@ class KubernetesJobOperator(KubernetesPodOperator):
         # ``hook.get_pod`` calls).
         pods_by_name: dict[str, k8s.V1Pod] = {}
         event_job = event.get("job")
-        job_namespace = (
-            event_job.get("metadata", {}).get("namespace") if isinstance(event_job, dict) else None
-        )
+        job_metadata = event_job.get("metadata", {}) if isinstance(event_job, dict) else {}
+        job_namespace = job_metadata.get("namespace")
         pod_namespace = event.get("pod_namespace") or event.get("namespace") or job_namespace
         unresolved_pods: list[tuple[str, str]] = []
         for pod_name in event.get("pod_names") or []:
@@ -347,16 +347,21 @@ class KubernetesJobOperator(KubernetesPodOperator):
         try:
             ti = context["ti"]
             ti.xcom_push(key="job", value=event["job"])
-            if event["status"] == "error":
-                raise AirflowException(event["message"])
+
+            job_name = job_metadata.get("name")
+            if job_name and pod_namespace:
+                self._include_job_pods(pods_by_name, job_name, pod_namespace)
 
             if self.get_logs:
-                for pod_name in event.get("pod_names") or []:
-                    if pod_name not in pods_by_name:
-                        # Pod was reported by the trigger but missing now (e.g. 404)
-                        self.log.warning("Skipping log retrieval for pod %s (not found).", pod_name)
-                        continue
-                    self._write_logs(pods_by_name[pod_name])
+                for pod_name, pod in pods_by_name.items():
+                    try:
+                        self._write_logs(pod)
+                    except (ApiException, HTTPError) as e:
+                        # Log retrieval is best-effort; the Job status is handled below.
+                        self.log.warning("Failed to read logs for Pod %s: %s", pod_name, e)
+
+            if event["status"] == "error":
+                raise AirflowException(event["message"])
 
             if self.do_xcom_push:
                 xcom_results: list[Any | None] = []
@@ -372,6 +377,22 @@ class KubernetesJobOperator(KubernetesPodOperator):
             self._cleanup_monitoring_pods_from_dict(
                 context, pods_by_name, unresolved_pods=unresolved_pods, event_status=event.get("status")
             )
+
+    def _include_job_pods(self, pods_by_name: dict[str, k8s.V1Pod], job_name: str, namespace: str) -> None:
+        """Add the Job's current Pods to the completion index, including deferred retries."""
+        try:
+            response = self.client.list_namespaced_pod(
+                namespace=namespace,
+                label_selector=f"batch.kubernetes.io/job-name={job_name}",
+            )
+        except (ApiException, HTTPError) as e:
+            self.log.warning("Failed to list Pods for Job %s in namespace %s: %s", job_name, namespace, e)
+            return
+
+        for pod in response.items:
+            metadata = pod.metadata
+            if metadata and metadata.name:
+                pods_by_name.setdefault(metadata.name, pod)
 
     @staticmethod
     def deserialize_job_template_file(path: str) -> k8s.V1Job:
